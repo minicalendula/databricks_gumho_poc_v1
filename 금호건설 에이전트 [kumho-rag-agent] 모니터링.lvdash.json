@@ -1,0 +1,985 @@
+{
+  "datasets": [
+    {
+      "name": "ds_kpi",
+      "displayName": "KPI Metrics",
+      "queryLines": [
+        "SELECT\n",
+        "  COUNT(1) AS total_requests,\n",
+        "  ROUND(COUNT(1) / GREATEST(COUNT(DISTINCT request_date, 1), 0)) AS daily_avg,\n",
+        "  ROUND(AVG(execution_duration_ms) / 1000, 1) AS avg_execute_sec,\n",
+        "  ROUND(\n",
+        "    SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) * 100.0\n",
+        "    / GREATEST(COUNT(*), 1), 2\n",
+        "  ) AS error_pct\n",
+        "FROM kh_poc.default.kumho_construction_agent_payload\n",
+        "WHERE request_time >= current_date() - INTERVAL 30 DAY\n"
+      ]
+    },
+    {
+      "name": "ds_daily_volume",
+      "displayName": "Daily Request Volume",
+      "queryLines": [
+        "SELECT\n",
+        "  CAST(from_utc_timestamp(request_time, 'Asia/Seoul') AS DATE) AS request_time_seoul,\n",
+        "  requester,\n",
+        "  COUNT(1) AS requests\n",
+        "FROM kh_poc.default.kumho_construction_agent_payload\n",
+        "WHERE request_time >= current_date() - INTERVAL 30 DAY\n",
+        "GROUP BY 1, 2\n",
+        "ORDER BY 1"
+      ]
+    },
+    {
+      "name": "ds_model_dist",
+      "displayName": "Model Distribution",
+      "queryLines": [
+        "SELECT\n",
+        "  entity_name AS model_entity,\n",
+        "  COUNT(*) AS call_count\n",
+        "FROM system.serving.endpoint_usage eu \n",
+        "JOIN system.serving.served_entities se ON eu.served_entity_id = se.served_entity_id\n",
+        "  AND request_time >= current_date() - INTERVAL 30 DAY\n",
+        "WHERE entity_name <> 'kh_poc_adb.default.kumho_construction_agent'\n",
+        "GROUP BY 1\n",
+        "ORDER BY 2 DESC"
+      ]
+    },
+    {
+      "name": "ds_latency_trend",
+      "displayName": "Latency Trend",
+      "queryLines": [
+        "WITH daily AS (\n",
+        "  SELECT\n",
+        "    CAST(from_utc_timestamp(request_time, 'Asia/Seoul') AS DATE) AS request_date,\n",
+        "    ROUND(percentile_approx(execution_duration_ms, 0.5) / 1000, 1) AS p50_sec,\n",
+        "    ROUND(percentile_approx(execution_duration_ms, 0.95) / 1000, 1) AS p95_sec\n",
+        "  FROM kh_poc.default.kumho_construction_agent_payload\n",
+        "  WHERE request_date >= current_date() - INTERVAL 30 DAY\n",
+        "  GROUP BY 1\n",
+        ")\n",
+        "SELECT request_date, 'P50' AS percentile, p50_sec AS latency_sec FROM daily\n",
+        "UNION ALL\n",
+        "SELECT request_date, 'P95' AS percentile, p95_sec AS latency_sec FROM daily\n",
+        "ORDER BY request_date, percentile"
+      ]
+    },
+    {
+      "name": "ds_latency_model",
+      "displayName": "Latency by Model",
+      "queryLines": [
+        "WITH model_stats AS (\n",
+        "  SELECT\n",
+        "    served_entity_name AS model_entity,\n",
+        "    ROUND(percentile_approx(request_processing_time_ms, 0.5) / 1000, 1) AS p50_sec,\n",
+        "    ROUND(percentile_approx(request_processing_time_ms, 0.95) / 1000, 1) AS p95_sec\n",
+        "  FROM system.serving.endpoint_usage\n",
+        "  WHERE endpoint_name = 'agents_kh_poc-default-kumho_construction_agent'\n",
+        "    AND request_time >= current_date() - INTERVAL 30 DAY\n",
+        "  GROUP BY 1\n",
+        ")\n",
+        "SELECT model_entity, 'P50' AS metric, p50_sec AS latency_sec FROM model_stats\n",
+        "UNION ALL\n",
+        "SELECT model_entity, 'P95' AS metric, p95_sec AS latency_sec FROM model_stats"
+      ]
+    },
+    {
+      "name": "ds_token_trend",
+      "displayName": "Token Consumption",
+      "queryLines": [
+        "-- 일별 토큰 사용량 요약\n",
+        "WITH raw AS (\n",
+        "  SELECT\n",
+        "    from_utc_timestamp(request_time, 'Asia/Seoul') AS request_time_seoul,\n",
+        "    response:databricks_output.trace.info.trace_metadata::STRING AS metadata_str\n",
+        "  FROM kh_poc.default.kumho_construction_agent_payload\n",
+        "  WHERE status_code = 200\n",
+        "  AND request_time >= current_date() - INTERVAL 30 DAY\n",
+        "),\n",
+        "token_extracted AS (\n",
+        "  SELECT\n",
+        "    CAST(request_time_seoul AS DATE) AS request_date,\n",
+        "    get_json_object(metadata_str, '$[\"mlflow.trace.tokenUsage\"]') AS token_usage_str\n",
+        "  FROM raw\n",
+        ")\n",
+        "SELECT\n",
+        "  request_date,\n",
+        "  COUNT(*) AS total_requests,\n",
+        "  SUM(CAST(get_json_object(token_usage_str, '$.input_tokens') AS BIGINT)) AS total_input_tokens,\n",
+        "  SUM(CAST(get_json_object(token_usage_str, '$.output_tokens') AS BIGINT)) AS total_output_tokens,\n",
+        "  SUM(CAST(get_json_object(token_usage_str, '$.total_tokens') AS BIGINT)) AS total_tokens,\n",
+        "  ROUND(AVG(CAST(get_json_object(token_usage_str, '$.total_tokens') AS BIGINT)), 0) AS avg_tokens_per_request,\n",
+        "  SUM(CASE WHEN token_usage_str IS NOT NULL THEN 1 ELSE 0 END) AS requests_with_token_info\n",
+        "FROM token_extracted\n",
+        "GROUP BY request_date\n",
+        "ORDER BY request_date DESC;"
+      ]
+    },
+    {
+      "name": "ds_cost_model",
+      "displayName": "Cost by Model",
+      "queryLines": [
+        "SELECT\n",
+        "  date_trunc('day', usage_date) AS dt,\n",
+        "  usage_metadata.serving_entity_name AS model_entity,\n",
+        "  ROUND(SUM(usage_quantity), 2) AS dbus\n",
+        "FROM system.billing.usage\n",
+        "WHERE usage_metadata.endpoint_name = 'agents_kh_poc-default-kumho_construction_agent'\n",
+        "  AND usage_date >= current_date() - INTERVAL 30 DAY\n",
+        "  AND billing_origin_product = 'MODEL_SERVING'\n",
+        "GROUP BY 1, 2\n",
+        "ORDER BY 1"
+      ]
+    },
+    {
+      "name": "ds_tool_freq",
+      "displayName": "Tool Call Frequency",
+      "queryLines": [
+        "SELECT\n",
+        "  tc.name AS tool_name,\n",
+        "  COUNT(*) AS call_count\n",
+        "FROM kh_poc.default.kumho_construction_agent_5_payload p\n",
+        "LATERAL VIEW EXPLODE(\n",
+        "  from_json(\n",
+        "    p.response:choices[0]:message:tool_calls,\n",
+        "    'ARRAY<STRUCT<name:STRING>>'\n",
+        "  )\n",
+        ") t AS tc\n",
+        "WHERE p.timestamp_ms >= unix_timestamp(current_date() - INTERVAL 30 DAY) * 1000\n",
+        "GROUP BY 1\n",
+        "ORDER BY 2 DESC"
+      ]
+    },
+    {
+      "name": "ds_recent_log",
+      "displayName": "Recent Request Log",
+      "queryLines": [
+        "SELECT\n",
+        "  request_time AS request_time,\n",
+        "  served_entity_name AS model,\n",
+        "  status_code AS status_code,\n",
+        "  ROUND(request_processing_time_ms / 1000, 1) AS latency_sec,\n",
+        "  input_token_count AS input_tokens,\n",
+        "  output_token_count AS output_tokens\n",
+        "FROM system.serving.endpoint_usage\n",
+        "WHERE endpoint_name = 'agents_kh_poc-default-kumho_construction_agent'\n",
+        "ORDER BY request_time DESC\n",
+        "LIMIT 100"
+      ]
+    },
+    {
+      "name": "ds_fmapi_cost_trend",
+      "displayName": "FMAPI Daily Cost",
+      "queryLines": [
+        "WITH usage AS (\n",
+        "  SELECT\n",
+        "    u.sku_name,\n",
+        "    u.usage_date,\n",
+        "    u.usage_quantity\n",
+        "  FROM\n",
+        "    system.billing.usage u\n",
+        "  WHERE\n",
+        "    u.billing_origin_product = 'MODEL_SERVING'\n",
+        "    AND u.record_type = 'ORIGINAL'\n",
+        "    AND u.usage_date >= current_date() - INTERVAL 30 DAY\n",
+        "),\n",
+        "prices AS (\n",
+        "  SELECT\n",
+        "    sku_name,\n",
+        "    pricing.effective_list.default AS price_per_unit,\n",
+        "    price_start_time,\n",
+        "    price_end_time\n",
+        "  FROM\n",
+        "    system.billing.list_prices\n",
+        "  WHERE\n",
+        "    cloud = 'AZURE'\n",
+        ")\n",
+        "SELECT\n",
+        "  u.usage_date,\n",
+        "  u.sku_name,\n",
+        "  ROUND(SUM(u.usage_quantity), 4) AS usage_dbus,\n",
+        "  ROUND(SUM(u.usage_quantity * p.price_per_unit), 2) AS cost_usd\n",
+        "FROM\n",
+        "  usage u\n",
+        "    LEFT JOIN prices p\n",
+        "      ON u.sku_name = p.sku_name\n",
+        "      AND u.usage_date >= DATE(p.price_start_time)\n",
+        "      AND (\n",
+        "        p.price_end_time IS NULL\n",
+        "        OR u.usage_date < DATE(p.price_end_time)\n",
+        "      )\n",
+        "GROUP BY\n",
+        "  u.usage_date,\n",
+        "  u.sku_name\n",
+        "ORDER BY\n",
+        "  u.usage_date"
+      ]
+    },
+    {
+      "name": "ds_endpoint_cost_trend",
+      "displayName": "Endpoint Daily Cost",
+      "queryLines": [
+        "WITH usage AS (\n",
+        "  SELECT\n",
+        "    u.usage_date,\n",
+        "    u.usage_metadata.endpoint_name AS endpoint_name,\n",
+        "    u.sku_name,\n",
+        "    u.usage_quantity\n",
+        "  FROM\n",
+        "    system.billing.usage u\n",
+        "  WHERE\n",
+        "    u.billing_origin_product = 'MODEL_SERVING'\n",
+        "    AND u.record_type = 'ORIGINAL'\n",
+        "    AND u.usage_date >= current_date() - INTERVAL 30 DAY\n",
+        "),\n",
+        "prices AS (\n",
+        "  SELECT\n",
+        "    sku_name,\n",
+        "    pricing.effective_list.default AS price_per_unit,\n",
+        "    price_start_time,\n",
+        "    price_end_time\n",
+        "  FROM\n",
+        "    system.billing.list_prices\n",
+        "  WHERE\n",
+        "    cloud = 'AZURE'\n",
+        ")\n",
+        "SELECT\n",
+        "  u.usage_date,\n",
+        "  u.endpoint_name,\n",
+        "  ROUND(SUM(u.usage_quantity), 4) AS usage_dbus,\n",
+        "  ROUND(SUM(u.usage_quantity * p.price_per_unit), 2) AS cost_usd\n",
+        "FROM\n",
+        "  usage u\n",
+        "    LEFT JOIN prices p\n",
+        "      ON u.sku_name = p.sku_name\n",
+        "      AND u.usage_date >= DATE(p.price_start_time)\n",
+        "      AND (\n",
+        "        p.price_end_time IS NULL\n",
+        "        OR u.usage_date < DATE(p.price_end_time)\n",
+        "      )\n",
+        "GROUP BY\n",
+        "  u.usage_date,\n",
+        "  u.endpoint_name\n",
+        "ORDER BY\n",
+        "  u.usage_date,\n",
+        "  cost_usd DESC"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "77b3b622",
+      "displayName": "Overview",
+      "layout": [
+        {
+          "widget": {
+            "name": "da0d05fa",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_token_trend",
+                  "fields": [
+                    {
+                      "name": "sum(requests_with_token_info)",
+                      "expression": "SUM(`requests_with_token_info`)"
+                    },
+                    {
+                      "name": "sum(total_requests)",
+                      "expression": "SUM(`total_requests`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "showTitle": true,
+                "title": "총 요청 (최근 30일)",
+                "showDescription": true,
+                "description": "/ 실제 응답이 재공된 요청"
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(total_requests)"
+                },
+                "target": {
+                  "fieldName": "sum(requests_with_token_info)"
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "940dfbda",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_daily_volume",
+                  "fields": [
+                    {
+                      "name": "countdistinct(request_time_seoul)",
+                      "expression": "COUNT(DISTINCT `request_time_seoul`)"
+                    },
+                    {
+                      "name": "avg(requests)",
+                      "expression": "AVG(`requests`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "showTitle": true,
+                "title": "일 평균 요청",
+                "showDescription": true,
+                "description": "/ 전체 기간(일)"
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(requests)"
+                },
+                "target": {
+                  "fieldName": "countdistinct(request_time_seoul)"
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "894faaf5",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_kpi",
+                  "fields": [
+                    {
+                      "name": "error_pct",
+                      "expression": "`error_pct`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "error_pct",
+                  "displayName": "에러율 (%)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "에러율 (%)"
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "824d5ce1",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_model_dist",
+                  "fields": [
+                    {
+                      "name": "call_count",
+                      "expression": "`call_count`"
+                    },
+                    {
+                      "name": "model_entity",
+                      "expression": "`model_entity`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "showTitle": true,
+                "title": "FM 모델별 호출 분포 (최근 30일)",
+                "showDescription": true,
+                "description": "(워크스페이스 전체)"
+              },
+              "widgetType": "pie",
+              "encodings": {
+                "angle": {
+                  "fieldName": "call_count",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "axis": {
+                    "hideTitle": true
+                  },
+                  "displayName": "호출수"
+                },
+                "color": {
+                  "fieldName": "model_entity",
+                  "legend": {
+                    "hide": false,
+                    "hideTitle": true
+                  },
+                  "displayName": "FM 모델",
+                  "scale": {
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "value": "databricks-claude-sonnet-4-6",
+                        "color": {
+                          "themeColorType": "visualizationColors",
+                          "position": 2
+                        }
+                      },
+                      {
+                        "value": "databricks-qwen3-embedding-0-6b",
+                        "color": {
+                          "themeColorType": "visualizationColors",
+                          "position": 1
+                        }
+                      }
+                    ]
+                  }
+                },
+                "label": {
+                  "show": true
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 7,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "8a0504bf",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_latency_trend",
+                  "fields": [
+                    {
+                      "name": "percentile",
+                      "expression": "`percentile`"
+                    },
+                    {
+                      "name": "request_date",
+                      "expression": "`request_date`"
+                    },
+                    {
+                      "name": "latency_sec",
+                      "expression": "`latency_sec`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "showTitle": true,
+                "title": "응답시간 추이 (P50 / P95)"
+              },
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "request_date",
+                  "axis": {
+                    "hideTitle": true,
+                    "hideLabels": false
+                  },
+                  "format": {
+                    "type": "date",
+                    "date": "year-month-day",
+                    "leadingZeros": true
+                  },
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "latency_sec",
+                  "axis": {
+                    "title": "응답 시간 (초)"
+                  },
+                  "displayName": "latency_sec",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "percentile",
+                  "legend": {
+                    "hideTitle": true,
+                    "position": "top"
+                  },
+                  "scale": {
+                    "type": "categorical"
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "c3d5efc8",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_token_trend",
+                  "fields": [
+                    {
+                      "name": "request_date",
+                      "expression": "`request_date`"
+                    },
+                    {
+                      "name": "total_input_tokens",
+                      "expression": "`total_input_tokens`"
+                    },
+                    {
+                      "name": "total_output_tokens",
+                      "expression": "`total_output_tokens`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "showTitle": true,
+                "title": "토큰 소비량 추이",
+                "showDescription": false
+              },
+              "mark": {
+                "layout": "group"
+              },
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "request_date",
+                  "axis": {
+                    "hideTitle": true
+                  },
+                  "format": {
+                    "type": "date",
+                    "date": "year-month-day",
+                    "leadingZeros": true
+                  },
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "fields": [
+                    {
+                      "fieldName": "total_input_tokens",
+                      "displayName": "입력토큰수"
+                    },
+                    {
+                      "fieldName": "total_output_tokens",
+                      "displayName": "출력토큰수"
+                    }
+                  ],
+                  "axis": {
+                    "title": "토큰수",
+                    "hideTitle": true
+                  }
+                },
+                "color": {
+                  "legend": {
+                    "position": "top"
+                  }
+                },
+                "label": {
+                  "show": true
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 7,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "pyungyun-eungdab-sigan-cho",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_kpi",
+                  "fields": [
+                    {
+                      "name": "avg_execute_sec",
+                      "expression": "`avg_execute_sec`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "showTitle": true,
+                "title": "평균 응답 시간(초)"
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg_execute_sec"
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "aejeonteu-sayong-chui",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_daily_volume",
+                  "fields": [
+                    {
+                      "name": "request_time_seoul",
+                      "expression": "`request_time_seoul`"
+                    },
+                    {
+                      "name": "sum(requests)",
+                      "expression": "SUM(`requests`)"
+                    },
+                    {
+                      "name": "countdistinct(requester)",
+                      "expression": "COUNT(DISTINCT `requester`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "showTitle": true,
+                "title": "에이전트 사용 추이"
+              },
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "request_time_seoul",
+                  "axis": {
+                    "hideTitle": true
+                  },
+                  "format": {
+                    "type": "date-time",
+                    "date": "year-month-day",
+                    "time": "none",
+                    "leadingZeros": true
+                  },
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "primary": {
+                    "fields": [
+                      {
+                        "fieldName": "sum(requests)",
+                        "displayName": "요청수"
+                      }
+                    ],
+                    "scale": {
+                      "type": "quantitative"
+                    },
+                    "axis": {
+                      "title": "요청수"
+                    },
+                    "format": {
+                      "type": "number-plain",
+                      "abbreviation": "compact",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 2
+                      }
+                    }
+                  },
+                  "secondary": {
+                    "fields": [
+                      {
+                        "fieldName": "countdistinct(requester)",
+                        "displayName": "활성유저수"
+                      }
+                    ],
+                    "scale": {
+                      "type": "quantitative"
+                    }
+                  }
+                },
+                "color": {
+                  "legend": {
+                    "position": "top"
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "fmapi_cost_trend",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_fmapi_cost_trend",
+                  "fields": [
+                    {
+                      "name": "sku_name",
+                      "expression": "`sku_name`"
+                    },
+                    {
+                      "name": "usage_date",
+                      "expression": "`usage_date`"
+                    },
+                    {
+                      "name": "sum(cost_usd)",
+                      "expression": "SUM(`cost_usd`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "title": "FMAPI 일별 비용 추이 (USD, 최근 30일간)",
+                "showTitle": true
+              },
+              "mark": {
+                "layout": "stack"
+              },
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "usage_date",
+                  "axis": {
+                    "hideTitle": true
+                  },
+                  "format": {
+                    "type": "date",
+                    "date": "year-month-day",
+                    "leadingZeros": true
+                  },
+                  "displayName": "usage_date",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "sum(cost_usd)",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 2
+                    },
+                    "abbreviation": "none"
+                  },
+                  "displayName": "비용 (USD)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "sku_name",
+                  "legend": {
+                    "position": "top"
+                  },
+                  "displayName": "SKU",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 19,
+            "width": 12,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "endpoint_cost_trend",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_endpoint_cost_trend",
+                  "fields": [
+                    {
+                      "name": "endpoint_name",
+                      "expression": "`endpoint_name`"
+                    },
+                    {
+                      "name": "usage_date",
+                      "expression": "`usage_date`"
+                    },
+                    {
+                      "name": "sum(cost_usd)",
+                      "expression": "SUM(`cost_usd`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "title": "각 모델(엔드포인트) 일별 비용 추이 (USD, 최근 30일간)",
+                "showTitle": true
+              },
+              "mark": {
+                "layout": "stack"
+              },
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "usage_date",
+                  "axis": {
+                    "hideTitle": true
+                  },
+                  "format": {
+                    "type": "date",
+                    "date": "year-month-day",
+                    "leadingZeros": true
+                  },
+                  "displayName": "usage_date",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "sum(cost_usd)",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "decimalPlaces": {
+                      "type": "exact",
+                      "places": 2
+                    },
+                    "abbreviation": "none"
+                  },
+                  "displayName": "비용 (USD)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "endpoint_name",
+                  "legend": {
+                    "position": "top"
+                  },
+                  "displayName": "엔드포인트",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                }
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 13,
+            "width": 12,
+            "height": 6
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "widgetHeaderAlignment": "ALIGNMENT_UNSPECIFIED"
+    },
+    "applyModeEnabled": false
+  }
+}
